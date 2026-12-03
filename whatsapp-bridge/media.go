@@ -78,6 +78,9 @@ func extractMediaInfo(msg *waProto.Message) mediaInfo {
 		return mediaInfo{"audio", "audio_" + stamp + ".ogg", aud.GetMimetype(), aud.GetURL(),
 			aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()}
 	}
+	if bundle := msg.GetMessageHistoryBundle(); bundle != nil {
+		return historyBundleInfo(bundle)
+	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		filename := doc.GetFileName()
 		if filename == "" {
@@ -140,14 +143,16 @@ func directPathFromURL(mediaURL string) string {
 // processed the message, and a history sync processes hundreds in one second.
 // The filename is the sender's to choose, so only its base name is used.
 func mediaCachePath(chatJID, messageID, filename string) string {
-	safe := func(s string) string {
-		s = strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(s)
-		if s == "." || s == ".." {
-			return "_"
-		}
-		return s
+	return filepath.Join("store", "media", safePathPart(chatJID), safePathPart(messageID)+"_"+safePathPart(filename))
+}
+
+// safePathPart makes s usable as one path element.
+func safePathPart(s string) string {
+	s = strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(s)
+	if s == "." || s == ".." {
+		return "_"
 	}
-	return filepath.Join("store", "media", safe(chatJID), safe(messageID)+"_"+safe(filename))
+	return s
 }
 
 // MediaDownloader implements whatsmeow.DownloadableMessage.
@@ -170,10 +175,11 @@ func (d *MediaDownloader) GetFileEncSHA256() []byte          { return d.FileEncS
 func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType { return d.MediaType }
 
 var whatsmeowMediaTypes = map[string]whatsmeow.MediaType{
-	"image":    whatsmeow.MediaImage,
-	"video":    whatsmeow.MediaVideo,
-	"audio":    whatsmeow.MediaAudio,
-	"document": whatsmeow.MediaDocument,
+	"image":          whatsmeow.MediaImage,
+	"video":          whatsmeow.MediaVideo,
+	"audio":          whatsmeow.MediaAudio,
+	"document":       whatsmeow.MediaDocument,
+	"history_bundle": whatsmeow.MediaHistory,
 }
 
 // downloadMedia fetches and decrypts a message's media into the cache, and
@@ -207,13 +213,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return media, absPath, nil
 	}
 
-	if media.URL == "" || len(media.MediaKey) == 0 || len(media.FileSHA256) == 0 ||
-		len(media.FileEncSHA256) == 0 || media.FileLength == 0 {
-		return mediaInfo{}, "", fmt.Errorf("incomplete media information for download")
-	}
-	waMediaType, ok := whatsmeowMediaTypes[media.Type]
-	if !ok {
-		return mediaInfo{}, "", fmt.Errorf("unsupported media type: %s", media.Type)
+	if err := checkDownloadable(media); err != nil {
+		return mediaInfo{}, "", err
 	}
 	if gone, err := messageStore.mediaGone(messageID, chatJID, media.URL); err == nil && gone {
 		return mediaInfo{}, "", fmt.Errorf("media is no longer on WhatsApp's servers; only the phone that has it can upload it again")
@@ -226,7 +227,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		FileLength:    media.FileLength,
 		FileSHA256:    media.FileSHA256,
 		FileEncSHA256: media.FileEncSHA256,
-		MediaType:     waMediaType,
+		MediaType:     whatsmeowMediaTypes[media.Type],
 	})
 	if rerr := messageStore.recordMediaFetch(messageID, chatJID, media.URL, err, time.Now()); rerr != nil {
 		fmt.Printf("Failed to record media download outcome for %s: %v\n", messageID, rerr)
@@ -259,6 +260,19 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	fmt.Printf("Downloaded %s media for message %s in %s to %s (%d bytes)\n",
 		media.Type, messageID, chatJID, absPath, len(data))
 	return media, absPath, nil
+}
+
+// checkDownloadable reports what stops media being downloaded. The file
+// length is not needed: whatsmeow checks the hashes, and a history bundle
+// carries none.
+func checkDownloadable(media mediaInfo) error {
+	if media.URL == "" || len(media.MediaKey) == 0 || len(media.FileSHA256) == 0 || len(media.FileEncSHA256) == 0 {
+		return fmt.Errorf("incomplete media information for download")
+	}
+	if _, ok := whatsmeowMediaTypes[media.Type]; !ok {
+		return fmt.Errorf("unsupported media type: %s", media.Type)
+	}
+	return nil
 }
 
 // nullIfEmpty stores an unknown value as NULL, so an upsert can tell it apart

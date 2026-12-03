@@ -502,6 +502,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		return
 	}
 
+	if err := saveHistoryBundle(chatJID, msg.Info.ID, msg.Message); err != nil {
+		logger.Warnf("Failed to save history bundle %s: %v", msg.Info.ID, err)
+	}
+
 	// Store message in database
 	err = messageStore.StoreMessage(
 		msg.Info.ID,
