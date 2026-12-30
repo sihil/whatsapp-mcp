@@ -50,7 +50,7 @@ func TestSyncRecordsJoinedGroupParticipants(t *testing.T) {
 			types.GroupParticipant{JID: lidJID("200000000000003")},
 		),
 	}}
-	if _, _, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, func() {}); err != nil {
+	if _, _, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, noPauses); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"15550001001@s.whatsapp.net", "15550001002@s.whatsapp.net", "200000000000003@lid"}
@@ -61,7 +61,7 @@ func TestSyncRecordsJoinedGroupParticipants(t *testing.T) {
 	// A later sync replaces the list, so someone who left is gone.
 	lister.joined = []*types.GroupInfo{withParticipants(groupInfo(tStandard, "Book club", "", false, false),
 		types.GroupParticipant{JID: pnJID("15550001001")})}
-	if _, _, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, func() {}); err != nil {
+	if _, _, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, noPauses); err != nil {
 		t.Fatal(err)
 	}
 	if got := participantsOf(t, s, tStandard); fmt.Sprint(got) != "[15550001001@s.whatsapp.net]" {
@@ -75,9 +75,9 @@ func TestSyncDropsParticipantsOfGroupsLeft(t *testing.T) {
 		withParticipants(groupInfo(tStandard, "Book club", "", false, false), types.GroupParticipant{JID: pnJID("15550001001")}),
 	}}
 	ctx := context.Background()
-	must(t, func() error { _, _, err := syncGroupLinks(ctx, lister, participantLIDs, s, t0, func() {}); return err }())
+	must(t, func() error { _, _, err := syncGroupLinks(ctx, lister, participantLIDs, s, t0, noPauses); return err }())
 	lister.joined = nil
-	must(t, func() error { _, _, err := syncGroupLinks(ctx, lister, participantLIDs, s, t0, func() {}); return err }())
+	must(t, func() error { _, _, err := syncGroupLinks(ctx, lister, participantLIDs, s, t0, noPauses); return err }())
 	if got := participantsOf(t, s, tStandard); len(got) != 0 {
 		t.Errorf("participants of a group left remain: %v", got)
 	}
@@ -94,7 +94,7 @@ func TestSyncRecordsCommunityWideMembers(t *testing.T) {
 			tCommunity: {pnJID("15550001001"), lidJID("200000000000002")},
 		},
 	}
-	if _, _, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, func() {}); err != nil {
+	if _, _, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, noPauses); err != nil {
 		t.Fatal(err)
 	}
 	want := "[15550001001@s.whatsapp.net 15550001002@s.whatsapp.net]"
@@ -110,7 +110,7 @@ func TestCommunityMembersRateLimitEndsThePass(t *testing.T) {
 		subGroups:      map[string][]*types.GroupLinkTarget{tCommunity: {}},
 		memberFailures: map[string]error{tCommunity: whatsmeow.ErrIQRateOverLimit},
 	}
-	_, remaining, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, func() {})
+	_, remaining, err := syncGroupLinks(context.Background(), lister, participantLIDs, s, t0, noPauses)
 	if err != errSubGroupsRateLimited || remaining != 1 {
 		t.Errorf("err %v remaining %d, want a rate limit with the community still due", err, remaining)
 	}

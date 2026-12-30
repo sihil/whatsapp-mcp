@@ -41,6 +41,28 @@ const subGroupsMaxAge = 24 * time.Hour
 
 var errSubGroupsRateLimited = errors.New("WhatsApp rate-limited the subgroup lookups")
 
+// lookupPacing spaces the community lookups: lookup between one community's
+// subgroups and its members, community before the next community. WhatsApp
+// lets two lookups through a couple of seconds apart but refuses a third, so
+// the community gap has to be much longer than the lookup gap.
+type lookupPacing struct {
+	lookup, community time.Duration
+	sleep             func(time.Duration)
+}
+
+const (
+	initialCommunityGap = time.Minute
+	rateLimitRetry      = 15 * time.Minute
+)
+
+// backOffCommunityGap is the community gap after a rate-limited pass.
+func backOffCommunityGap(gap time.Duration) time.Duration {
+	if 2*gap > rateLimitRetry {
+		return rateLimitRetry
+	}
+	return 2 * gap
+}
+
 // upsertGroupLink takes a full snapshot of one group: its parent is
 // authoritative, but an unknown name never blanks a known one.
 const upsertGroupLink = `
@@ -137,11 +159,11 @@ type groupLister interface {
 // syncGroupLinks records every joined group with its members, then asks each
 // community it found, by membership or as a group's parent, for its subgroups
 // and for everyone across them. Lookups are
-// paced by pause, a community synced within subGroupsMaxAge of now is skipped,
+// paced by pacing, a community synced within subGroupsMaxAge of now is skipped,
 // and a rate limit ends the pass early with errSubGroupsRateLimited: those
 // left over are asked on a later pass. It reports the communities recorded
 // and those still due.
-func syncGroupLinks(ctx context.Context, lister groupLister, lids lidMapper, store *MessageStore, now time.Time, pause func()) (recorded, remaining int, err error) {
+func syncGroupLinks(ctx context.Context, lister groupLister, lids lidMapper, store *MessageStore, now time.Time, pacing lookupPacing) (recorded, remaining int, err error) {
 	joined, err := lister.GetJoinedGroups(ctx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("listing joined groups: %w", err)
@@ -196,7 +218,7 @@ func syncGroupLinks(ctx context.Context, lister groupLister, lids lidMapper, sto
 	var failures []string
 	for i, community := range due {
 		if i > 0 {
-			pause()
+			pacing.sleep(pacing.community)
 		}
 		subs, err := lister.GetSubGroups(ctx, community)
 		if errors.Is(err, whatsmeow.ErrIQRateOverLimit) {
@@ -209,7 +231,7 @@ func syncGroupLinks(ctx context.Context, lister groupLister, lids lidMapper, sto
 		if err := store.PutSubGroups(community, subs); err != nil {
 			return recorded, len(due) - i, err
 		}
-		pause()
+		pacing.sleep(pacing.lookup)
 		everyone, err := lister.GetLinkedGroupsParticipants(ctx, community)
 		if errors.Is(err, whatsmeow.ErrIQRateOverLimit) {
 			return recorded, len(due) - i, errSubGroupsRateLimited
@@ -372,9 +394,10 @@ func syncCommunities(client *whatsmeow.Client, store *MessageStore, logger waLog
 		return
 	}
 	defer store.syncingCommunities.Store(false)
+	gap := initialCommunityGap
 	for attempt := 1; attempt <= 6; attempt++ {
 		recorded, remaining, err := syncGroupLinks(context.Background(), client, client.Store.LIDs, store, time.Now(),
-			func() { time.Sleep(2 * time.Second) })
+			lookupPacing{lookup: 2 * time.Second, community: gap, sleep: time.Sleep})
 		logger.Infof("Community structure: %d communities synced, %d still due", recorded, remaining)
 		if !errors.Is(err, errSubGroupsRateLimited) {
 			if err != nil {
@@ -382,7 +405,8 @@ func syncCommunities(client *whatsmeow.Client, store *MessageStore, logger waLog
 			}
 			return
 		}
-		logger.Warnf("%v; retrying in 15 minutes", err)
-		time.Sleep(15 * time.Minute)
+		gap = backOffCommunityGap(gap)
+		logger.Warnf("%v; retrying in %v, then %v between communities", err, rateLimitRetry, gap)
+		time.Sleep(rateLimitRetry)
 	}
 }
