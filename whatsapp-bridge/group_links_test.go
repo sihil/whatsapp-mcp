@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -135,7 +136,7 @@ func TestSyncGroupLinks(t *testing.T) {
 			},
 		},
 	}
-	recorded, remaining, err := syncGroupLinks(context.Background(), lister, fakeLIDMapper{}, s, t0, func() {})
+	recorded, remaining, err := syncGroupLinks(context.Background(), lister, fakeLIDMapper{}, s, t0, noPauses)
 	if err != nil {
 		t.Fatalf("syncGroupLinks: %v", err)
 	}
@@ -266,23 +267,24 @@ func TestSyncGroupLinksPacesAndStopsWhenRateLimited(t *testing.T) {
 	first, second, third := "120363000000000201@g.us", "120363000000000202@g.us", "120363000000000203@g.us"
 	lister := communitiesLister(first, second, third)
 	lister.failures[second] = whatsmeow.ErrIQRateOverLimit
-	pauses := 0
+	var pauses []time.Duration
 
-	recorded, remaining, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0, func() { pauses++ })
+	recorded, remaining, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0, recordPauses(&pauses))
 	if !errors.Is(err, errSubGroupsRateLimited) {
 		t.Fatalf("err = %v, want rate limited", err)
 	}
 	if recorded != 1 || remaining != 2 || len(lister.asked) != 2 {
 		t.Errorf("recorded %d, remaining %d, asked %v", recorded, remaining, lister.asked)
 	}
-	// The first community's subgroups and members, then the second's subgroups.
-	if pauses != 2 {
-		t.Errorf("%d pauses between 3 lookups", pauses)
+	// A short pause between one community's subgroups and members, and the
+	// community gap before the next community's subgroups.
+	if want := []time.Duration{time.Second, time.Minute}; !slices.Equal(pauses, want) {
+		t.Errorf("pauses = %v, want %v", pauses, want)
 	}
 
 	delete(lister.failures, second)
 	lister.asked = nil
-	recorded, remaining, err = syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0.Add(time.Hour), func() {})
+	recorded, remaining, err = syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0.Add(time.Hour), noPauses)
 	if err != nil || recorded != 2 || remaining != 0 {
 		t.Fatalf("retry: recorded %d, remaining %d, err %v", recorded, remaining, err)
 	}
@@ -291,7 +293,7 @@ func TestSyncGroupLinksPacesAndStopsWhenRateLimited(t *testing.T) {
 	}
 
 	lister.asked = nil
-	if _, _, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0.Add(25*time.Hour), func() {}); err != nil {
+	if _, _, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0.Add(25*time.Hour), noPauses); err != nil {
 		t.Fatal(err)
 	}
 	if len(lister.asked) != 3 {
@@ -323,7 +325,7 @@ func TestSyncGroupLinksRecordsMembership(t *testing.T) {
 			tCommunity: {linkTarget(tSubgroup, "Corstorphine", false), linkTarget(tHidden, "Leith", false)},
 		},
 	}
-	if _, _, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0, func() {}); err != nil {
+	if _, _, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0, noPauses); err != nil {
 		t.Fatal(err)
 	}
 	if !isMember(t, s, tSubgroup) || !isMember(t, s, tStandard) {
@@ -334,7 +336,7 @@ func TestSyncGroupLinksRecordsMembership(t *testing.T) {
 	}
 
 	lister.joined = lister.joined[:1]
-	if _, _, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0.Add(time.Hour), func() {}); err != nil {
+	if _, _, err := syncGroupLinks(ctx, lister, fakeLIDMapper{}, s, t0.Add(time.Hour), noPauses); err != nil {
 		t.Fatal(err)
 	}
 	if isMember(t, s, tStandard) {
@@ -387,5 +389,26 @@ func TestMigrateGroupLinksAddsMembership(t *testing.T) {
 	defer s.Close()
 	if isMember(t, s, tStandard) {
 		t.Error("existing rows should start as not joined until the next sync")
+	}
+}
+
+var noPauses = lookupPacing{sleep: func(time.Duration) {}}
+
+func recordPauses(into *[]time.Duration) lookupPacing {
+	return lookupPacing{lookup: time.Second, community: time.Minute, sleep: func(d time.Duration) { *into = append(*into, d) }}
+}
+
+// Each rate-limited pass doubles the gap between communities, up to the
+// retry interval, so the pace settles below WhatsApp's limit.
+func TestCommunityGapBacksOff(t *testing.T) {
+	gap := initialCommunityGap
+	var got []time.Duration
+	for range 6 {
+		gap = backOffCommunityGap(gap)
+		got = append(got, gap)
+	}
+	want := []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 15 * time.Minute, 15 * time.Minute, 15 * time.Minute}
+	if !slices.Equal(got, want) {
+		t.Errorf("gaps = %v, want %v", got, want)
 	}
 }
